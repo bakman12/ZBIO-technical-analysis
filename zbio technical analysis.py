@@ -1,76 +1,185 @@
+import argparse
+import sys
 import yfinance as yf
 import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
 
-# 1. Fetch 1-year daily data for ZBIO and XBI (Biotech Benchmark)
-tickers = ["ZBIO", "XBI"]
-data = yf.download(tickers, period="1y", interval="1d", auto_adjust=True)
+def fetch_clean_data(ticker: str, benchmark: str, period: str) -> pd.DataFrame:
+    """Download and align adjusted OHLC data for any ticker and benchmark."""
+    raw = yf.download(
+        [ticker, benchmark],
+        period=period,
+        interval="1d",
+        auto_adjust=True,
+        progress=False,
+    )
+    if raw.empty or "Close" not in raw:
+        raise ValueError(f"No market data returned for '{ticker}' or '{benchmark}'.")
 
-df = pd.DataFrame({
-    "Close": data["Close"]["ZBIO"],
-    "High": data["High"]["ZBIO"],
-    "Low": data["Low"]["ZBIO"],
-    "Volume": data["Volume"]["ZBIO"],
-    "XBI_Close": data["Close"]["XBI"]
-}).dropna()
+    # Handle single vs. multi-ticker column structures safely
+    try:
+        df = pd.DataFrame({
+            "Close": raw["Close"][ticker],
+            "High": raw["High"][ticker],
+            "Low": raw["Low"][ticker],
+            "Bench_Close": raw["Close"][benchmark],
+        }).dropna()
+    except KeyError as exc:
+        raise ValueError(f"Invalid ticker symbol provided: {exc}") from exc
 
-# 2. Calculate Moving Averages & 14-Day RSI
-df["SMA_50"] = df["Close"].rolling(window=50).mean()
-df["SMA_200"] = df["Close"].rolling(window=200).mean()
+    if len(df) < 65:
+        raise ValueError(
+            f"Insufficient overlapping history ({len(df)} days). Need at least 65 trading days."
+        )
 
-delta = df["Close"].diff()
-gain = delta.clip(lower=0).rolling(window=14).mean()
-loss = (-delta.clip(upper=0)).rolling(window=14).mean()
-rs = gain / loss
-df["RSI_14"] = 100 - (100 / (1 + rs))
+    return df
 
-# 3. Calculate 14-Day ATR (Volatility-Adjusted Stop-Loss Sizing)
-high_low = df["High"] - df["Low"]
-high_close = (df["High"] - df["Close"].shift()).abs()
-low_close = (df["Low"] - df["Close"].shift()).abs()
-tr = pd.concat([high_low, high_close, low_close], axis=1).max(axis=1)
-df["ATR_14"] = tr.rolling(window=14).mean()
 
-# 4. Calculate Daily Returns & Beta vs. XBI
-df["ZBIO_Ret"] = df["Close"].pct_change()
-df["XBI_Ret"] = df["XBI_Close"].pct_change()
-beta_xbi = df["ZBIO_Ret"].cov(df["XBI_Ret"]) / df["XBI_Ret"].var()
+def analyze_equity_risk(
+    ticker: str,
+    benchmark: str,
+    period: str = "2y",
+    sim_days: int = 30,
+    n_sims: int = 5000,
+    seed: int = 42,
+) -> None:
+    df = fetch_clean_data(ticker, benchmark, period)
 
-latest_price = df["Close"].iloc[-1]
-latest_atr = df["ATR_14"].iloc[-1]
-suggested_stop = latest_price - (2.5 * latest_atr)
+    # 1. Log Returns & Annualized Volatility (252 trading days)
+    df["Log_Ret"] = np.log(df["Close"] / df["Close"].shift(1))
+    df["Bench_Ret"] = np.log(df["Bench_Close"] / df["Bench_Close"].shift(1))
+    returns = df["Log_Ret"].dropna()
 
-print(f"Latest ZBIO Price: ${latest_price:.2f}")
-print(f"14-Day RSI: {df['RSI_14'].iloc[-1]:.1f}")
-print(f"14-Day ATR: ${latest_atr:.2f} | Suggested 2.5x ATR Stop-Loss: ${suggested_stop:.2f}")
-print(f"1-Year Beta vs. XBI Biotech ETF: {beta_xbi:.2f}")
+    ann_vol = returns.std() * np.sqrt(252)
 
-# 5. Plot Price, Moving Averages, Support/Resistance & RSI
-fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(12, 8), gridspec_kw={"height_ratios": [3, 1]}, sharex=True)
+    # 2. Static & 60-Day Rolling Sector Beta
+    static_beta = df["Log_Ret"].cov(df["Bench_Ret"]) / df["Bench_Ret"].var()
+    rolling_cov = df["Log_Ret"].rolling(60).cov(df["Bench_Ret"])
+    rolling_var = df["Bench_Ret"].rolling(60).var()
+    df["Rolling_Beta_60d"] = rolling_cov / rolling_var
 
-ax1.plot(df.index, df["Close"], label="ZBIO Close", color="#1f77b4", linewidth=2)
-ax1.plot(df.index, df["SMA_50"], label="50-Day SMA", color="#ff7f0e", linestyle="--")
-ax1.plot(df.index, df["SMA_200"], label="200-Day SMA", color="#2ca02c", linestyle="-.")
+    # 3. Tail Risk: 95% Historical VaR vs. Parametric Normal VaR & Expected Shortfall (CVaR)
+    var_95 = np.percentile(returns, 5)
+    cvar_95 = returns[returns <= var_95].mean()
+    norm_var_95 = returns.mean() - 1.645 * returns.std()
 
-# Key Technical Levels
-ax1.axhspan(24.00, 25.50, color="green", alpha=0.12, label="Support / Entry Zone ($24.00-$25.50)")
-ax1.axhline(28.75, color="red", linestyle=":", linewidth=1.3, label="Resistance ($28.75)")
-ax1.axhline(21.50, color="black", linestyle="--", linewidth=1.1, label="Hard Stop-Loss ($21.50)")
+    # 4. 14-Day ATR for Volatility-Adjusted Sizing
+    tr = pd.concat(
+        [
+            df["High"] - df["Low"],
+            (df["High"] - df["Close"].shift()).abs(),
+            (df["Low"] - df["Close"].shift()).abs(),
+        ],
+        axis=1,
+    ).max(axis=1)
+    df["ATR_14"] = tr.rolling(14).mean()
 
-ax1.set_title("Zenas BioPharma (NASDAQ: ZBIO) — Technical Setup & Trade Execution", fontsize=14, fontweight="bold")
-ax1.set_ylabel("Price (USD)")
-ax1.legend(loc="upper left")
-ax1.grid(True, alpha=0.3)
+    latest_price = df["Close"].iloc[-1]
+    latest_atr = df["ATR_14"].iloc[-1]
+    atr_stop = latest_price - (2.5 * latest_atr)
 
-# RSI Subplot
-ax2.plot(df.index, df["RSI_14"], color="purple", label="14-Day RSI")
-ax2.axhline(70, color="red", linestyle="--", alpha=0.6)
-ax2.axhline(30, color="green", linestyle="--", alpha=0.6)
-ax2.set_ylabel("RSI (14)")
-ax2.set_ylim(0, 100)
-ax2.grid(True, alpha=0.3)
+    # 5. NumPy Bootstrapped Monte Carlo Simulation
+    rng = np.random.default_rng(seed)
+    sampled_returns = rng.choice(returns.values, size=(sim_days, n_sims), replace=True)
+    price_paths = latest_price * np.exp(np.cumsum(sampled_returns, axis=0))
+    price_paths = np.vstack([np.full(n_sims, latest_price), price_paths])
+    p5, p50, p95 = np.percentile(price_paths, [5, 50, 95], axis=1)
 
-plt.tight_layout()
-plt.savefig("ZBIO_Technical_Chart.png", dpi=300)
-plt.show()
+    # Console Summary
+    print(f"\n=== Quantitative Risk Report: {ticker} vs. {benchmark} ({period}) ===")
+    print(f"Latest Price:           {latest_price:.2f}")
+    print(f"Annualized Volatility:  {ann_vol:.1%}")
+    print(f"Full-Period Beta:       {static_beta:.2f} (vs. {benchmark})")
+    print(f"95% Historical VaR:     {var_95:.2%} (Parametric Normal VaR: {norm_var_95:.2%})")
+    print(f"95% Expected Shortfall: {cvar_95:.2%} (Avg loss on worst 5% of days)")
+    print(f"14-Day ATR:             {latest_atr:.2f} | 2.5x ATR Stop: {atr_stop:.2f}")
+    print(f"{sim_days}-Day Sim 5th/95th:    {p5[-1]:.2f} / {p95[-1]:.2f}\n")
+
+    # 6. Visualization: 3-Panel Dashboard
+    fig, (ax1, ax2, ax3) = plt.subplots(
+        3, 1, figsize=(12, 11), gridspec_kw={"height_ratios": [2, 1.2, 1.5]}
+    )
+
+    ax1.plot(df.index, df["Close"], label=f"{ticker} Close", color="#1f77b4", linewidth=1.8)
+    ax1.plot(
+        df.index,
+        df["Close"] - 2.5 * df["ATR_14"],
+        label="2.5x ATR Trailing Risk Band",
+        color="#d62728",
+        linestyle="--",
+        alpha=0.8,
+    )
+    ax1.set_title(
+        f"{ticker} Quantitative Risk Profile & Bootstrapped Monte Carlo ({n_sims:,} Paths)",
+        fontsize=13,
+        fontweight="bold",
+    )
+    ax1.set_ylabel("Price")
+    ax1.legend(loc="upper left")
+    ax1.grid(True, alpha=0.3)
+
+    ax2.plot(
+        df.index,
+        df["Rolling_Beta_60d"],
+        color="#2ca02c",
+        label=f"60-Day Rolling Beta vs. {benchmark}",
+    )
+    ax2.axhline(static_beta, color="black", linestyle=":", label=f"Full-Period Beta ({static_beta:.2f})")
+    ax2.axhline(1.0, color="gray", linestyle="--", alpha=0.5)
+    ax2.set_ylabel("Beta")
+    ax2.legend(loc="upper left")
+    ax2.grid(True, alpha=0.3)
+
+    days_axis = np.arange(sim_days + 1)
+    ax3.plot(days_axis, price_paths[:, :50], color="#1f77b4", alpha=0.08)
+    ax3.plot(days_axis, p50, color="#1f77b4", linewidth=2, label="Median Simulated Path (50th Pct)")
+    ax3.fill_between(
+        days_axis, p5, p95, color="#1f77b4", alpha=0.2, label="90% Confidence Cone (5th–95th Pct)"
+    )
+    ax3.axhline(atr_stop, color="#d62728", linestyle="--", label=f"Current 2.5x ATR Stop ({atr_stop:.2f})")
+    ax3.set_title(f"{sim_days}-Day Bootstrapped Forward Price Distribution", fontsize=11, fontweight="bold")
+    ax3.set_xlabel("Trading Days Ahead")
+    ax3.set_ylabel("Simulated Price")
+    ax3.legend(loc="upper left")
+    ax3.grid(True, alpha=0.3)
+
+    plt.tight_layout()
+    output_file = f"{ticker}_vs_{benchmark}_Risk_Dashboard.png"
+    plt.savefig(output_file, dpi=300)
+    print(f"Saved dashboard to {output_file}")
+    plt.show()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Quantitative Equity Risk & Volatility Analyzer")
+    parser.add_argument("--ticker", type=str, help="Target equity ticker (e.g., AAPL, SHEL.L)")
+    parser.add_argument("--benchmark", type=str, help="Benchmark index/ETF ticker (e.g., SPY, ^FTSE)")
+    parser.add_argument("--period", type=str, default="2y", help="Lookback window (e.g., 1y, 2y, 5y)")
+    parser.add_argument("--days", type=int, default=30, help="Monte Carlo horizon in trading days")
+    parser.add_argument("--sims", type=int, default=5000, help="Number of Monte Carlo paths")
+    args = parser.parse_args()
+
+    # Interactive fallback if CLI flags aren't passed
+    ticker = (args.ticker or input("Enter target ticker (e.g., AAPL, NVDA, AZN.L): ")).strip().upper()
+    benchmark = (args.benchmark or input("Enter benchmark ticker (e.g., SPY, QQQ, ^FTSE): ")).strip().upper()
+
+    if not ticker or not benchmark:
+        print("Error: Both a target ticker and a benchmark ticker are required.")
+        sys.exit(1)
+
+    try:
+        analyze_equity_risk(
+            ticker=ticker,
+            benchmark=benchmark,
+            period=args.period,
+            sim_days=args.days,
+            n_sims=args.sims,
+        )
+    except ValueError as err:
+        print(f"Data Error: {err}")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
